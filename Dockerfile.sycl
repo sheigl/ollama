@@ -1,0 +1,57 @@
+# Lean SYCL-only Ollama image (CPU + SYCL backends)
+# Build: docker build -f Dockerfile.sycl -t ollama:sycl .
+# Run:   docker run --device=/dev/dri -p 11434:11434 ollama:sycl
+
+ARG ONEAPIVERSION=2025.1.3
+ARG CMAKEVERSION=3.31.2
+ARG PARALLEL=8
+
+# SYCL backend build
+FROM --platform=linux/amd64 intel/oneapi-basekit:${ONEAPIVERSION}-0-devel-ubuntu22.04 AS sycl
+ARG CMAKEVERSION
+RUN apt-get update && apt-get install -y curl ccache patchelf \
+    && curl -fsSL https://github.com/Kitware/CMake/releases/download/v${CMAKEVERSION}/cmake-${CMAKEVERSION}-linux-$(uname -m).tar.gz | tar xz -C /usr/local --strip-components 1
+ENV LDFLAGS=-s
+COPY CMakeLists.txt CMakePresets.json .
+COPY ml/backend/ggml/ggml ml/backend/ggml/ggml
+ARG PARALLEL
+RUN --mount=type=cache,target=/root/.ccache \
+    cmake --preset 'SYCL' \
+        && cmake --build --parallel ${PARALLEL} --preset 'SYCL' \
+        && cmake --install build --component SYCL --strip --parallel ${PARALLEL}
+
+# CPU backend build (reuses oneapi image which has gcc)
+FROM sycl AS cpu
+RUN --mount=type=cache,target=/root/.ccache \
+    cmake --preset 'CPU' \
+        && cmake --build --parallel ${PARALLEL} --preset 'CPU' \
+        && cmake --install build --component CPU --strip --parallel ${PARALLEL}
+
+# Go binary build
+FROM sycl AS build
+WORKDIR /go/src/github.com/ollama/ollama
+COPY go.mod go.sum .
+RUN curl -fsSL https://golang.org/dl/go$(awk '/^go/ { print $2 }' go.mod).linux-$(case $(uname -m) in x86_64) echo amd64 ;; aarch64) echo arm64 ;; esac).tar.gz | tar xz -C /usr/local
+ENV PATH=/usr/local/go/bin:$PATH
+RUN go mod download
+COPY . .
+ARG GOFLAGS="'-ldflags=-w -s'"
+ENV CGO_ENABLED=1
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -buildmode=pie -o /bin/ollama .
+
+# Runtime image with Intel GPU support
+FROM ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y ca-certificates \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=cpu dist/lib/ollama /usr/lib/ollama
+COPY --from=sycl dist/lib/ollama /usr/lib/ollama
+COPY --from=build /bin/ollama /usr/bin/ollama
+ENV ZES_ENABLE_SYSMAN=1
+ENV OLLAMA_SYCL=1
+ENV OLLAMA_HOST=0.0.0.0:11434
+EXPOSE 11434
+ENTRYPOINT ["/bin/ollama"]
+CMD ["serve"]
